@@ -1,0 +1,7 @@
+streamlit
+nltk
+numpy
+sounddevice
+faster-whisper
+av<19
+pyttsx3
