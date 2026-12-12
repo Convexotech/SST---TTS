@@ -1,17 +1,15 @@
-import os
+import io
 import sqlite3
 import tempfile
 from datetime import datetime
-import numpy as np
-import sounddevice as sd
-import streamlit as st
 import nltk
-from nltk.tokenize import word_tokenize
-from nltk.corpus import stopwords
+import streamlit as st
 from faster_whisper import WhisperModel
-import pyttsx3
+from gtts import gTTS
+from nltk.corpus import stopwords
+from nltk.tokenize import word_tokenize
 
-st.set_page_config(page_title="Atendimento por Voz com PLN e TTS", layout="centered")
+st.set_page_config(page_title="Atendimento por Voz — Render", layout="centered")
 
 DB_PATH = "chamados.db"
 
@@ -70,10 +68,18 @@ def listar_chamados():
     return dados
 
 
-def gravar_audio(duracao=5, fs=16000):
-    audio = sd.rec(int(duracao * fs), samplerate=fs, channels=1, dtype="float32")
-    sd.wait()
-    return audio.flatten()
+def transcrever_bytes_audio(audio_bytes, sufixo=".wav"):
+    with tempfile.NamedTemporaryFile(delete=False, suffix=sufixo) as tmp:
+        tmp.write(audio_bytes)
+        caminho_tmp = tmp.name
+
+    try:
+        segmentos, _ = whisper_model.transcribe(caminho_tmp, language="pt")
+        return " ".join([seg.text for seg in segmentos]).strip()
+    finally:
+        import os
+        if os.path.exists(caminho_tmp):
+            os.remove(caminho_tmp)
 
 
 def classificar_problema(texto):
@@ -110,85 +116,50 @@ def classificar_problema(texto):
     return melhor_categoria, base_conhecimento[melhor_categoria]["solucao"]
 
 
-def config_engine(velocidade=175, volume=1.0):
-    engine = pyttsx3.init()
-    for voice in engine.getProperty("voices"):
-        info = f"{voice.id} {voice.name}".lower()
-        if "pt" in info or "brazil" in info or "portuguese" in info:
-            engine.setProperty("voice", voice.id)
-            break
-    engine.setProperty("rate", velocidade)
-    engine.setProperty("volume", volume)
-    return engine
-
-
-def falar_resposta(texto, velocidade=175, volume=1.0):
-    engine = config_engine(velocidade=velocidade, volume=volume)
-    engine.say(texto)
-    engine.runAndWait()
-    engine.stop()
-
-
-def gerar_wav_resposta(texto, velocidade=175, volume=1.0):
-    engine = config_engine(velocidade=velocidade, volume=volume)
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as tmp:
-        caminho_wav = tmp.name
-
-    engine.save_to_file(texto, caminho_wav)
-    engine.runAndWait()
-    engine.stop()
-
-    with open(caminho_wav, "rb") as f:
-        audio_bytes = f.read()
-
-    os.remove(caminho_wav)
-    return audio_bytes
+def gerar_mp3_resposta(texto):
+    mp3_fp = io.BytesIO()
+    tts = gTTS(text=texto, lang="pt")
+    tts.write_to_fp(mp3_fp)
+    mp3_fp.seek(0)
+    return mp3_fp.read()
 
 
 init_db()
 
-st.title("Atendimento por Voz — Escuta, PLN e Resposta Falada")
+st.title("Atendimento por Voz — Produção (Render)")
 
-duracao = st.slider("Tempo de gravação do microfone (segundos):", 3, 15, 5)
+audio_gravado = st.audio_input("Grave o problema pelo microfone do navegador:")
+arquivo_audio = st.file_uploader("Ou envie um arquivo de áudio:", type=["wav", "mp3", "m4a", "ogg"])
 
-col1, col2 = st.columns(2)
-with col1:
-    velocidade = st.slider("Velocidade da voz de resposta:", 100, 260, 175, 5)
-with col2:
-    volume = st.slider("Volume da resposta:", 0.0, 1.0, 1.0, 0.05)
+audio_bytes = None
+sufixo = ".wav"
 
-resposta_automatica = st.checkbox("Falar a solução automaticamente após classificar", value=True)
-modo_audio = st.radio(
-    "Saída de voz:",
-    ["Alto-falante do computador", "Player WAV na tela"],
-)
+if audio_gravado is not None:
+    audio_bytes = audio_gravado.getvalue()
+    sufixo = ".wav"
+elif arquivo_audio is not None:
+    audio_bytes = arquivo_audio.getvalue()
+    nome = arquivo_audio.name.lower()
+    if "." in nome:
+        sufixo = "." + nome.rsplit(".", 1)[-1]
 
-if st.button("Falar Problema", type="primary"):
-    with st.spinner("Gravando áudio..."):
-        audio_array = gravar_audio(duracao=duracao)
-
-    with st.spinner("Transcrevendo com Whisper..."):
-        segmentos, _ = whisper_model.transcribe(audio_array, language="pt")
-        texto_transcrito = " ".join([seg.text for seg in segmentos]).strip()
+if audio_bytes and st.button("Processar Chamado", type="primary"):
+    with st.spinner("Transcrevendo áudio com Whisper (CPU)..."):
+        texto_transcrito = transcrever_bytes_audio(audio_bytes, sufixo=sufixo)
 
     if texto_transcrito:
         categoria, solucao = classificar_problema(texto_transcrito)
         salvar_chamado(texto_transcrito, categoria, solucao)
 
         st.subheader("Resultado do Atendimento")
-        st.write(f"**Você disse:** {texto_transcrito}")
+        st.write(f"**Transcrição:** {texto_transcrito}")
         st.info(f"**Categoria:** {categoria}")
         st.success(f"**Solução:** {solucao}")
 
         mensagem_falada = f"Identifiquei {categoria}. Solução recomendada: {solucao}"
-
-        if resposta_automatica:
-            if modo_audio == "Alto-falante do computador":
-                with st.spinner("Reproduzindo resposta por voz..."):
-                    falar_resposta(mensagem_falada, velocidade=velocidade, volume=volume)
-            else:
-                audio_bytes = gerar_wav_resposta(mensagem_falada, velocidade=velocidade, volume=volume)
-                st.audio(audio_bytes, format="audio/wav")
+        with st.spinner("Gerando resposta em áudio..."):
+            mp3_bytes = gerar_mp3_resposta(mensagem_falada)
+        st.audio(mp3_bytes, format="audio/mp3")
     else:
         st.warning("Não foi possível identificar fala clara no áudio.")
 
@@ -201,10 +172,6 @@ if chamados:
         with st.expander(f"Chamado #{item[0]} | {item[3]} ({item[1]})"):
             st.write(f"**Transcrição:** {item[2]}")
             st.write(f"**Solução:** {item[4]}")
-            if st.button("Ouvir solução novamente", key=f"ouvir_{item[0]}"):
-                if modo_audio == "Alto-falante do computador":
-                    falar_resposta(item[4], velocidade=velocidade, volume=volume)
-                else:
-                    st.audio(gerar_wav_resposta(item[4], velocidade=velocidade, volume=volume), format="audio/wav")
+            st.audio(gerar_mp3_resposta(item[4]), format="audio/mp3")
 else:
     st.caption("Nenhum chamado registrado ainda.")
